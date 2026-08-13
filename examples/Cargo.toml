@@ -1,0 +1,53 @@
+[package]
+name = "symqtt-examples"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+autolib = false
+autobins = false
+
+[dependencies]
+bytes = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }
+symqtt = { workspace = true }
+symqtt-transport = { workspace = true, features = ["tls"] }
+
+[[example]]
+name = "v3-pub-sub"
+path = "v3/pub_sub.rs"
+
+[[example]]
+name = "v3-unsub"
+path = "v3/unsub.rs"
+
+[[example]]
+name = "v3-tls"
+path = "v3/tls.rs"
+
+[[example]]
+name = "v3-reconnect"
+path = "v3/reconnect.rs"
+
+[[example]]
+name = "v5-pub-sub"
+path = "v5/pub_sub.rs"
+
+[[example]]
+name = "v5-unsub"
+path = "v5/unsub.rs"
+
+[[example]]
+name = "v5-auth"
+path = "v5/auth.rs"
+
+[[example]]
+name = "v5-tls"
+path = "v5/tls.rs"
+
+[[example]]
+name = "v5-reconnect"
+path = "v5/reconnect.rs"

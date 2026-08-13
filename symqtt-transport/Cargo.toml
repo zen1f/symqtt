@@ -1,0 +1,39 @@
+[package]
+name = "symqtt-transport"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/symqtt-transport"
+categories = ["network-programming"]
+keywords = ["mqtt", "transport", "tcp", "tls", "blocking"]
+description = "Transport implementations (TCP/TLS) for symqtt"
+
+[dependencies]
+symqtt = { workspace = true }
+
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+
+[features]
+default = ["tcp"]
+tcp = []
+
+# User-facing: enable TLS (defaults to rustls + webpki roots)
+tls = ["tls-rustls"]
+
+# Backend selection
+tls-rustls = ["__rustls", "dep:webpki-roots"]
+tls-rustls-native-certs = ["__rustls", "dep:rustls-native-certs"]
+
+# Internal: shared rustls dependencies
+__rustls = ["dep:rustls", "dep:rustls-pemfile"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

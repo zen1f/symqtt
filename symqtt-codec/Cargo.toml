@@ -1,0 +1,28 @@
+[package]
+name = "symqtt-codec"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/symqtt-codec"
+keywords = ["mqtt", "mqtt5", "codec", "iot", "protocol"]
+categories = ["network-programming", "parser-implementations"]
+description = "MQTT 3.1.1/5.0 packet codec — role-neutral, runtime-free"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "codec"
+harness = false

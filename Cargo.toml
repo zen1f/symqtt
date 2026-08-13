@@ -1,0 +1,31 @@
+[workspace]
+members = ["symqtt-codec", "symqtt", "symqtt-transport", "examples"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85.0"
+authors = ["zen1f <zen1f.sh@gmail.com>"]
+homepage = "https://github.com/zen1f/symqtt"
+repository = "https://github.com/zen1f/symqtt"
+
+[workspace.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[workspace.dependencies]
+log = "0.4"
+bytes = "1"
+thiserror = "2"
+smallvec = "1"
+env_logger = "0.11"
+
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls-pemfile = "2"
+webpki-roots = "1"
+rustls-native-certs = "0.8"
+
+symqtt = { path = "symqtt", version = "0.1.0" }
+symqtt-codec = { path = "symqtt-codec", version = "0.1.0" }
+symqtt-transport = { path = "symqtt-transport", version = "0.1.0" }
