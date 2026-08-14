@@ -231,3 +231,11 @@ pub fn connack_with_props(props: codec::ConnAckProperties) -> Vec<u8> {
         properties: props,
     }))
 }
+
+pub fn connack_session_present() -> Vec<u8> {
+    encode_packet(&codec::Packet::ConnAck(codec::ConnAck {
+        session_present: true,
+        reason_code: codec::ReasonCode::Success,
+        properties: codec::ConnAckProperties::default(),
+    }))
+}

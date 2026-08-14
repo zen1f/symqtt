@@ -8,6 +8,11 @@
 - [symqtt-codec](symqtt-codec/CHANGELOG.md)
 - [symqtt-transport](symqtt-transport/CHANGELOG.md)
 
+## 2026-08-14
+
+- `symqtt` 0.1.1：修复 v5 inflight 重传使用上一连接的 topic alias 问题
+- `symqtt` 0.1.1：v5 后台线程改名为 `m5-r-{client_id}` / `m5-ka-{client_id}`
+
 ## 2026-08-13
 
 - 首次公开 workspace：`symqtt`、`symqtt-codec`、`symqtt-transport`（均为 `0.1.0`）

@@ -177,3 +177,69 @@ fn publish_retain_not_supported() {
 
     client.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
 }
+
+#[test]
+fn reconnect_retransmits_inflight_without_stale_topic_alias() {
+    let session = Session::new();
+    let connack = connack_with_props(codec::ConnAckProperties {
+        topic_alias_maximum: Some(10),
+        ..Default::default()
+    });
+    let (transport, capture) = mock_transport(connack);
+    let client = Client::connect(test_connect_opts(), MockHandler::new(), session.clone(), transport).unwrap();
+
+    let msg = PublishMessage::new("sensors/temp", Bytes::from("42")).qos(QoS::AtLeastOnce);
+    let _first = client.publish(&msg).unwrap();
+    let _second = client.publish(&msg).unwrap();
+
+    let first_conn = decode_all_packets(&capture.lock().unwrap());
+    let original: Vec<_> = first_conn
+        .iter()
+        .filter_map(|p| match p {
+            codec::Packet::Publish(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(original.len(), 2, "expected two PUBLISH packets: {first_conn:?}");
+    assert_eq!(original[0].topic, "sensors/temp");
+    assert_eq!(original[0].properties.topic_alias, Some(1));
+    assert_eq!(original[1].topic, "", "second publish should use empty topic + alias");
+    assert_eq!(original[1].properties.topic_alias, Some(1));
+
+    let reconnect_connack = encode_packet(&codec::Packet::ConnAck(codec::ConnAck {
+        session_present: true,
+        reason_code: ReasonCode::Success,
+        properties: codec::ConnAckProperties {
+            topic_alias_maximum: Some(10),
+            ..Default::default()
+        },
+    }));
+    let (transport2, capture2) = mock_transport(reconnect_connack);
+    let client2 = Client::connect(test_connect_opts(), MockHandler::new(), session, transport2).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    client2.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
+
+    let packets = decode_all_packets(&capture2.lock().unwrap());
+    let retransmitted: Vec<_> = packets
+        .iter()
+        .filter_map(|p| match p {
+            codec::Packet::Publish(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retransmitted.len(),
+        2,
+        "expected two retransmitted PUBLISH packets: {packets:?}"
+    );
+    for p in retransmitted {
+        assert!(p.dup, "retransmit must have DUP=1");
+        assert_eq!(p.topic, "sensors/temp");
+        assert!(
+            p.properties.topic_alias.is_none(),
+            "reconnect must not replay a stale topic alias: {p:?}"
+        );
+    }
+
+    client.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
+}

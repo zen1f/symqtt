@@ -8,6 +8,11 @@ Repository timeline. Crate versions are recorded in each crate's changelog.
 - [symqtt-codec](symqtt-codec/CHANGELOG.md)
 - [symqtt-transport](symqtt-transport/CHANGELOG.md)
 
+## 2026-08-14
+
+- `symqtt` 0.1.1: v5 inflight retransmission no longer reuses topic aliases from the previous connection
+- `symqtt` 0.1.1: v5 background threads renamed to `m5-r-{client_id}` / `m5-ka-{client_id}`
+
 ## 2026-08-13
 
 - Initial public workspace: `symqtt`, `symqtt-codec`, `symqtt-transport` (each `0.1.0`)

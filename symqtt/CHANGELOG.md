@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1 - 2026-08-14
+
+### Changed
+
+- v5: shorten background thread names to `m5-r-{client_id}` and `m5-ka-{client_id}` so they fit typical 15-character OS thread name limits
+
+### Fixed
+
+- v5: store inflight PUBLISH with the original topic and no topic alias, so reconnect retransmission does not replay a stale alias after the connection mapping is reset
+
 ## 0.1.0 - 2026-08-13
 
 ### Added

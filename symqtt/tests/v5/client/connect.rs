@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use bytes::Bytes;
 use symqtt::v5::{Client, ConnectOptions, Session};
 use symqtt_codec::v5::{self as codec, ReasonCode};
 
@@ -99,4 +100,40 @@ fn drop_sends_disconnect_packet_to_broker() {
         matches!(last, Some(codec::Packet::Disconnect(_))),
         "last packet should be DISCONNECT: {packets:?}"
     );
+}
+
+#[test]
+fn connect_retransmits_inflight_when_session_present() {
+    let session = Session::new();
+    let pkid = session.alloc_pkid().unwrap();
+    let publish = codec::Publish {
+        dup: false,
+        qos: symqtt_codec::QoS::AtLeastOnce,
+        retain: false,
+        topic: "a/b".to_string(),
+        pkid: Some(pkid),
+        properties: codec::PublishProperties::default(),
+        payload: Bytes::from("hello"),
+    };
+    let _rx = session.track_publish(pkid, publish);
+
+    let (transport, capture) = mock_transport(connack_session_present());
+    let handler = MockHandler::new();
+
+    let client = Client::connect(test_connect_opts(), handler, session, transport).unwrap();
+    assert!(client.is_connected());
+
+    std::thread::sleep(Duration::from_millis(50));
+    client.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
+
+    let packets = decode_all_packets(&capture.lock().unwrap());
+    let retransmitted = packets.iter().find(|p| matches!(p, codec::Packet::Publish(_)));
+    match retransmitted {
+        Some(codec::Packet::Publish(p)) => {
+            assert!(p.dup, "retransmitted publish must have DUP=1");
+            assert_eq!(p.pkid, Some(pkid));
+            assert_eq!(p.topic, "a/b");
+        }
+        _ => panic!("expected a retransmitted PUBLISH in captured packets: {packets:?}"),
+    }
 }

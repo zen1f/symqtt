@@ -322,7 +322,7 @@ impl<H: InboundHandler, T: Transport, A: AuthHandler> Client<H, T, A> {
         // Spawn read thread BEFORE sending CONNECT so it's ready for CONNACK
         let inner_ = inner.clone();
         std::thread::Builder::new()
-            .name(format!("mqtt5-{}-read", inner.opts.client_id))
+            .name(format!("m5-r-{}", inner.opts.client_id))
             .spawn(move || {
                 let _guard = read_down_tx;
                 inner_.read_loop(reader, handshake_tx);
@@ -354,7 +354,7 @@ impl<H: InboundHandler, T: Transport, A: AuthHandler> Client<H, T, A> {
 
             let inner_ = inner.clone();
             std::thread::Builder::new()
-                .name(format!("mqtt5-{}-keepalive", inner_.opts.client_id))
+                .name(format!("m5-ka-{}", inner_.opts.client_id))
                 .spawn(move || {
                     let _guard = keepalive_down_tx;
                     inner_.keepalive(stop_rx);
@@ -444,9 +444,13 @@ impl<H: InboundHandler, T: Transport, A: AuthHandler> Client<H, T, A> {
             .ok_or(Error::WindowFull(server.receive_maximum))?;
         publish.pkid = Some(pkid);
 
-        let pkt = codec::Packet::Publish(publish.clone());
+        // Inflight keeps the original topic and no alias so reconnect
+        // retransmission stays valid after the connection mapping is reset.
+        let mut inflight = codec::Publish::from(msg);
+        inflight.pkid = Some(pkid);
+        let rx = self.inner.session.track_publish(pkid, inflight);
 
-        let rx = self.inner.session.track_publish(pkid, publish);
+        let pkt = codec::Packet::Publish(publish);
 
         if let Err(e) = self.inner.send_packet(&pkt, msg.timeout) {
             log::warn!("failed to send publish pkid={pkid}: {e}");

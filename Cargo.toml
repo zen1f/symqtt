@@ -5,7 +5,6 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-license-file = "LICENSE"
 rust-version = "1.85.0"
 authors = ["zen1f <zen1f.sh@gmail.com>"]
 homepage = "https://github.com/zen1f/symqtt"
@@ -27,6 +26,6 @@ rustls-pemfile = "2"
 webpki-roots = "1"
 rustls-native-certs = "0.8"
 
-symqtt = { path = "symqtt", version = "0.1.0" }
+symqtt = { path = "symqtt", version = "0.1.1" }
 symqtt-codec = { path = "symqtt-codec", version = "0.1.0" }
 symqtt-transport = { path = "symqtt-transport", version = "0.1.0" }

@@ -4,7 +4,6 @@ version = "0.0.0"
 publish = false
 edition.workspace = true
 license.workspace = true
-license-file.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 autolib = false
