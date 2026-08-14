@@ -5,6 +5,7 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
+license-file = "LICENSE"
 rust-version = "1.85.0"
 authors = ["zen1f <zen1f.sh@gmail.com>"]
 homepage = "https://github.com/zen1f/symqtt"
