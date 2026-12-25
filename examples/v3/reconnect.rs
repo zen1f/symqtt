@@ -118,7 +118,7 @@ fn main() {
     *shared.client.lock().unwrap() = Some(client);
 
     // Main loop: publish periodically, connection is auto-recovered in on_disconnect
-    for i in 0u32.. {
+    for i in 0u32..=u32::MAX {
         thread::sleep(Duration::from_secs(3));
 
         let guard = shared.client.lock().unwrap();
