@@ -137,3 +137,66 @@ fn connect_retransmits_inflight_when_session_present() {
         _ => panic!("expected a retransmitted PUBLISH in captured packets: {packets:?}"),
     }
 }
+
+#[test]
+fn connect_returns_io_error_when_read_fails_before_connack() {
+    let mut reader = MockReader::new(Vec::new());
+    reader.fail_with = Some(std::io::ErrorKind::ConnectionReset);
+    let writer = MockWriter::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let transport = MockTransport { reader, writer };
+
+    let start = std::time::Instant::now();
+    let result = Client::connect(test_connect_opts(), MockHandler::new(), Session::new(), transport);
+    match result {
+        Err(symqtt::v5::Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        Err(e) => panic!("expected Io(ConnectionReset), got: {e:?}"),
+        Ok(_) => panic!("expected Io(ConnectionReset), got: Ok"),
+    }
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn connect_returns_disconnected_when_eof_before_connack() {
+    let (transport, _capture) = mock_transport_eof(Vec::new());
+
+    let start = std::time::Instant::now();
+    let result = Client::connect(test_connect_opts(), MockHandler::new(), Session::new(), transport);
+    match result {
+        Err(symqtt::v5::Error::Disconnected) => {}
+        Err(e) => panic!("expected Disconnected, got: {e:?}"),
+        Ok(_) => panic!("expected Disconnected, got: Ok"),
+    }
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn read_error_reports_io_to_on_disconnect() {
+    let connack = connack_success();
+    // Pause after CONNACK so the read error lands after the handshake marks the connection alive
+    let mut reader = MockReader::new(connack.clone());
+    reader.pause_after = Some(connack.len());
+    reader.fail_with = Some(std::io::ErrorKind::ConnectionReset);
+    let writer = MockWriter::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let transport = MockTransport { reader, writer };
+    let handler = MockHandler::new();
+
+    let client = Client::connect(test_connect_opts(), handler.clone(), Session::new(), transport).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert!(!client.is_connected());
+    let discs = handler.disconnects.lock().unwrap();
+    assert_eq!(discs.len(), 1, "on_disconnect calls: {discs:?}");
+    assert!(
+        discs[0].starts_with("transport I/O"),
+        "on_disconnect reason: {}",
+        discs[0]
+    );
+}

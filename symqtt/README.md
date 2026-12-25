@@ -40,7 +40,7 @@ If you already run Tokio, use rumqttc.
 ```toml
 [dependencies]
 symqtt = "0.1"
-symqtt-transport = "0.1"
+symqtt-transport = "0.2"
 bytes = "1"
 ```
 

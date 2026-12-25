@@ -132,3 +132,42 @@ fn connect_clears_session_when_clean_session_indicated() {
     let new_pkid = session.alloc_pkid().unwrap();
     assert_eq!(new_pkid, 1, "session should be cleared, first alloc should be pkid=1");
 }
+
+#[test]
+fn connect_returns_io_error_when_read_fails_before_connack() {
+    let mut reader = MockReader::new(Vec::new());
+    reader.fail_with = Some(std::io::ErrorKind::ConnectionReset);
+    let writer = MockWriter::new(Arc::new(Mutex::new(Vec::new())));
+    let transport = MockTransport { reader, writer };
+
+    let start = std::time::Instant::now();
+    let result = Client::connect(test_connect_opts(), MockHandler::new(), Session::new(), transport);
+    match result {
+        Err(symqtt::v3::Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        Err(e) => panic!("expected Io(ConnectionReset), got: {e:?}"),
+        Ok(_) => panic!("expected Io(ConnectionReset), got: Ok"),
+    }
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn connect_returns_disconnected_when_eof_before_connack() {
+    let (transport, _capture) = mock_transport_eof(Vec::new());
+
+    let start = std::time::Instant::now();
+    let result = Client::connect(test_connect_opts(), MockHandler::new(), Session::new(), transport);
+    match result {
+        Err(symqtt::v3::Error::Disconnected) => {}
+        Err(e) => panic!("expected Disconnected, got: {e:?}"),
+        Ok(_) => panic!("expected Disconnected, got: Ok"),
+    }
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        start.elapsed()
+    );
+}

@@ -28,6 +28,8 @@ use crate::v5::{ConnectOptions, InboundHandler, PublishMessage, SubscribeFilter}
 enum HandshakePacket {
     ConnAck(codec::ConnAck),
     Auth(codec::Auth),
+    /// Read thread stopped before CONNACK arrived
+    Closed(Error),
 }
 
 /// Blocking MQTT 5.0 client
@@ -422,9 +424,10 @@ impl<H: InboundHandler, T: Transport, A: AuthHandler> Client<H, T, A> {
         let mut publish = codec::Publish::from(msg);
 
         // Apply topic alias (outbound)
-        if let Some((alias, ok)) = self.inner.outbound_aliases.lock().unwrap().resolve(msg.topic) {
+        let alias = self.inner.outbound_aliases.lock().unwrap().resolve(msg.topic);
+        if let Some((alias, registered)) = alias {
             publish.properties.topic_alias = Some(alias);
-            if ok {
+            if registered {
                 publish.topic = String::new(); // send empty topic when alias is known
             }
         }
@@ -433,6 +436,10 @@ impl<H: InboundHandler, T: Transport, A: AuthHandler> Client<H, T, A> {
         if matches!(msg.qos, QoS::AtMostOnce) {
             let pkt = codec::Packet::Publish(publish);
             self.inner.send_packet(&pkt, msg.timeout)?;
+            if let Some((_, false)) = alias {
+                // Registering PUBLISH is written; later PUBLISHes on this topic may omit it
+                self.inner.outbound_aliases.lock().unwrap().register(msg.topic);
+            }
             return Ok(None);
         }
 
@@ -456,6 +463,10 @@ impl<H: InboundHandler, T: Transport, A: AuthHandler> Client<H, T, A> {
             log::warn!("failed to send publish pkid={pkid}: {e}");
             self.inner.session.release_pkid(pkid);
             return Err(e);
+        }
+        if let Some((_, false)) = alias {
+            // Registering PUBLISH is written; later PUBLISHes on this topic may omit it
+            self.inner.outbound_aliases.lock().unwrap().register(msg.topic);
         }
 
         log::debug!(
@@ -652,11 +663,15 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send, A: AuthHandler> ClientIn
             let pkt = match deadline {
                 Some(ddl) => hs_rx
                     .recv_timeout(ddl.saturating_duration_since(Instant::now()))
-                    .map_err(|_| Error::Timeout)?,
+                    .map_err(|e| match e {
+                        mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                        mpsc::RecvTimeoutError::Disconnected => Error::Disconnected,
+                    })?,
                 None => hs_rx.recv().map_err(|_| Error::Disconnected)?,
             };
             match pkt {
                 HandshakePacket::ConnAck(connack) => break connack,
+                HandshakePacket::Closed(e) => return Err(e),
                 HandshakePacket::Auth(auth) => {
                     if auth.status != AuthStatus::Continue {
                         return Err(Error::AuthFailed(codec::ReasonCode::NotAuthorized));
@@ -784,27 +799,36 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send, A: AuthHandler> ClientIn
 
         loop {
             if let Err(e) = self.drain_decoded_packets(&mut buf, &hs_tx) {
-                self.terminate(e, false, true);
+                self.terminate_read(e, &hs_tx);
                 return;
             }
 
             let n = match reader.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(ref e) => {
-                    if (e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock)
-                        && !self.alive.load(Ordering::SeqCst)
-                    {
-                        return;
-                    } else {
-                        break;
-                    }
+                Err(e)
+                    if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                        && !self.alive.load(Ordering::SeqCst) =>
+                {
+                    return;
+                }
+                Err(e) => {
+                    self.terminate_read(Error::Io(e), &hs_tx);
+                    return;
                 }
             };
             buf.extend_from_slice(&tmp[..n]);
         }
 
-        self.terminate(Error::Disconnected, false, true);
+        self.terminate_read(Error::Disconnected, &hs_tx);
+    }
+
+    /// Terminate after the read side stops, and hand the same error to `handshake()` if it is still waiting
+    fn terminate_read(&self, error: Error, hs_tx: &mpsc::SyncSender<HandshakePacket>) {
+        // terminate() runs first so on_disconnect fires before handshake() returns and clears `alive`
+        self.terminate(error.clone(), false, true);
+        // handshake() drops the receiver when it returns, so a failed send after that is expected
+        let _ = hs_tx.try_send(HandshakePacket::Closed(error));
     }
 
     /// Keepalive thread main loop

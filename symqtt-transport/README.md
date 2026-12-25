@@ -13,7 +13,7 @@ Implements [`Transport`](https://docs.rs/symqtt/latest/symqtt/transport/trait.Tr
 
 ```toml
 [dependencies]
-symqtt-transport = "0.1"
+symqtt-transport = "0.2"
 ```
 
 ```rust
@@ -34,13 +34,23 @@ let transport = TcpTransport::builder("127.0.0.1:1883")
 
 ```toml
 [dependencies]
-symqtt-transport = { version = "0.1", features = ["tls"] }
+symqtt-transport = { version = "0.2", features = ["tls"] }
 ```
 
 ```rust
-use symqtt_transport::tls::TlsTransport;
+use std::time::Duration;
 
-let transport = TlsTransport::builder("broker.example.com:8883")
+use symqtt_transport::tls::{TlsConfig, TlsTransport};
+
+let config = TlsConfig {
+    server_name: "broker.example.com".to_string(),
+    ca: None,
+    client_auth: None,
+    danger_skip_verify: false,
+};
+let transport = TlsTransport::builder("broker.example.com:8883", config)
+    .connect_timeout(Duration::from_secs(5))
+    .nodelay(true)
     .connect()
     .expect("tls connect failed");
 ```

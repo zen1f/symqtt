@@ -7,54 +7,50 @@
 //! Feature flags:
 //! - `tls-rustls` — pure Rust via rustls + webpki roots (default)
 //! - `tls-rustls-native-certs` — rustls with platform CA store
-
-use std::io;
-use std::path::PathBuf;
+//!
+//! Certificates and private keys are passed as DER ([`CertificateDer`], [`PrivateKeyDer`]).
+//! [`PemObject`] loads them from PEM files or bytes; DER bytes convert with `From` / `TryFrom`.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use symqtt_transport::tls::{CertificateDer, ClientAuth, PemObject, PrivateKeyDer, TlsConfig};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let ca = CertificateDer::pem_file_iter("ca.pem")?.collect::<Result<Vec<_>, _>>()?;
+//! let client_auth = ClientAuth {
+//!     cert_chain: CertificateDer::pem_file_iter("client.pem")?.collect::<Result<Vec<_>, _>>()?,
+//!     key: PrivateKeyDer::from_pem_file("client-key.pem")?,
+//! };
+//! let config = TlsConfig {
+//!     server_name: "broker.example.com".to_string(),
+//!     ca: Some(ca),
+//!     client_auth: Some(client_auth),
+//!     danger_skip_verify: false,
+//! };
+//! # Ok(())
+//! # }
+//! ```
 
 mod rustls;
 
-pub use rustls::TlsTransport;
+pub use rustls::{TlsTransport, TlsTransportBuilder};
+pub use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-/// PEM certificate/key source — file path or in-memory bytes
-///
-/// Supports certificate chains: a single PEM source may contain
-/// multiple concatenated certificates (e.g. root + intermediate CAs).
-pub enum Cert {
-    /// Read from a filesystem path
-    File(PathBuf),
-    /// Provide PEM bytes directly in memory
-    Bytes(Vec<u8>),
-}
-
-impl Cert {
-    /// Read the raw PEM bytes from this source
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::Error`] if the file path does not exist or lacks read permission.
-    pub fn read(&self) -> io::Result<Vec<u8>> {
-        match self {
-            Cert::File(path) => std::fs::read(path),
-            Cert::Bytes(bytes) => Ok(bytes.clone()),
-        }
-    }
-}
-
-/// Client certificate and private key for mutual TLS authentication
+/// Client certificate chain and private key for mutual TLS authentication
 pub struct ClientAuth {
-    /// Client certificate chain in PEM format
-    pub cert: Cert,
-    /// Private key corresponding to the client certificate
-    pub key: Cert,
+    /// Client certificate chain, leaf certificate first
+    pub cert_chain: Vec<CertificateDer<'static>>,
+    /// Private key corresponding to the leaf certificate
+    pub key: PrivateKeyDer<'static>,
 }
 
 /// TLS connection configuration
 pub struct TlsConfig {
     /// Server name used for SNI and certificate verification
     pub server_name: String,
-    /// Custom CA certificate chain (overrides the default root store when set).
-    /// A single PEM source may contain multiple certificates.
-    pub ca: Option<Cert>,
+    /// Custom CA certificates (overrides the default root store when set)
+    pub ca: Option<Vec<CertificateDer<'static>>>,
     /// Client certificate for mutual TLS (optional)
     pub client_auth: Option<ClientAuth>,
     /// Skip server certificate verification (DANGEROUS, testing only)

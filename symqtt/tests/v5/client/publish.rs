@@ -243,3 +243,113 @@ fn reconnect_retransmits_inflight_without_stale_topic_alias() {
 
     client.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
 }
+
+fn captured_publishes(capture: &SharedBuf) -> Vec<codec::Publish> {
+    decode_all_packets(&capture.lock().unwrap())
+        .into_iter()
+        .filter_map(|p| match p {
+            codec::Packet::Publish(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn publish_after_packet_too_large_resends_topic_with_alias() {
+    let connack = connack_with_props(codec::ConnAckProperties {
+        topic_alias_maximum: Some(10),
+        maximum_packet_size: Some(200),
+        ..Default::default()
+    });
+    let (transport, capture) = mock_transport(connack);
+    let client = Client::connect(test_connect_opts(), MockHandler::new(), Session::new(), transport).unwrap();
+
+    let big = PublishMessage::new("t/a", Bytes::from(vec![0u8; 500]));
+    assert!(
+        client
+            .publish(&big)
+            .unwrap_err()
+            .to_string()
+            .contains("packet too large")
+    );
+    client.publish(&PublishMessage::new("t/a", Bytes::from("x"))).unwrap();
+
+    let sent = captured_publishes(&capture);
+    assert_eq!(sent.len(), 1, "only the small PUBLISH reaches the wire: {sent:?}");
+    assert_eq!(sent[0].topic, "t/a", "alias was never registered, topic must be sent");
+    assert_eq!(sent[0].properties.topic_alias, Some(1));
+    client.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
+}
+
+#[test]
+fn publish_after_window_full_resends_topic_with_alias() {
+    let connack = connack_with_props(codec::ConnAckProperties {
+        topic_alias_maximum: Some(10),
+        receive_maximum: Some(1),
+        ..Default::default()
+    });
+    let (transport, capture) = mock_transport(connack);
+    let client = Client::connect(test_connect_opts(), MockHandler::new(), Session::new(), transport).unwrap();
+
+    let _hold = client
+        .publish(&PublishMessage::new("hold", Bytes::from("1")).qos(QoS::AtLeastOnce))
+        .unwrap();
+    let full = client.publish(&PublishMessage::new("t/b", Bytes::from("2")).qos(QoS::AtLeastOnce));
+    assert!(full.unwrap_err().to_string().contains("window full"));
+    client.publish(&PublishMessage::new("t/b", Bytes::from("3"))).unwrap();
+
+    let sent = captured_publishes(&capture);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let last = &sent[1];
+    assert_eq!(last.topic, "t/b", "alias was never registered, topic must be sent");
+    assert_eq!(last.properties.topic_alias, Some(2));
+    client.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
+}
+
+#[test]
+fn concurrent_first_publish_registers_alias_before_reuse() {
+    const THREADS: usize = 8;
+    const TOPICS: usize = 10;
+    for round in 0..20 {
+        let connack = connack_with_props(codec::ConnAckProperties {
+            topic_alias_maximum: Some(TOPICS as u16),
+            ..Default::default()
+        });
+        let (transport, capture) = mock_transport(connack);
+        let client = std::sync::Arc::new(
+            Client::connect(test_connect_opts(), MockHandler::new(), Session::new(), transport).unwrap(),
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let client = client.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    for k in 0..TOPICS {
+                        let topic = format!("c/{k}");
+                        barrier.wait();
+                        client.publish(&PublishMessage::new(&topic, Bytes::from("x"))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        // Wire order: an empty-topic PUBLISH must follow one that registered its alias
+        let mut registered: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
+        for p in captured_publishes(&capture) {
+            let alias = p.properties.topic_alias.expect("aliases enabled and table has room");
+            if p.topic.is_empty() {
+                assert!(
+                    registered.contains_key(&alias),
+                    "round {round}: alias {alias} used before registration"
+                );
+            } else if let Some(prev) = registered.insert(alias, p.topic.clone()) {
+                assert_eq!(prev, p.topic, "round {round}: alias {alias} remapped");
+            }
+        }
+        client.disconnect(ReasonCode::Success, Some(Duration::from_secs(1)));
+    }
+}

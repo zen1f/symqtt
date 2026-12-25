@@ -20,6 +20,8 @@ pub struct MockReader {
     /// waiting briefly before delivering the rest.
     pub pause_after: Option<usize>,
     pub paused: bool,
+    /// If set, `read()` returns this error once `data` is exhausted
+    pub fail_with: Option<io::ErrorKind>,
 }
 
 impl MockReader {
@@ -31,6 +33,7 @@ impl MockReader {
             shutdown_rx: None,
             pause_after: None,
             paused: false,
+            fail_with: None,
         }
     }
 }
@@ -47,6 +50,9 @@ impl Read for MockReader {
         }
 
         if self.pos >= self.data.len() {
+            if let Some(kind) = self.fail_with {
+                return Err(io::Error::new(kind, "mock read failure"));
+            }
             if self.block_on_empty {
                 if let Some(ref rx) = self.shutdown_rx {
                     let _ = rx.recv();
@@ -190,6 +196,7 @@ pub fn mock_transport_with_pause(broker_data: Vec<u8>, pause_after: Option<usize
         shutdown_rx: Some(shutdown_rx),
         pause_after,
         paused: false,
+        fail_with: None,
     };
     let writer = MockWriter {
         capture: capture.clone(),

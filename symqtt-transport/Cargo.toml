@@ -1,6 +1,6 @@
 [package]
 name = "symqtt-transport"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -16,7 +16,7 @@ description = "Transport implementations (TCP/TLS) for symqtt"
 symqtt = { workspace = true }
 
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 
@@ -32,7 +32,7 @@ tls-rustls = ["__rustls", "dep:webpki-roots"]
 tls-rustls-native-certs = ["__rustls", "dep:rustls-native-certs"]
 
 # Internal: shared rustls dependencies
-__rustls = ["dep:rustls", "dep:rustls-pemfile"]
+__rustls = ["dep:rustls", "dep:rustls-pki-types"]
 
 [package.metadata.docs.rs]
 all-features = true

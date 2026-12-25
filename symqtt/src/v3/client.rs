@@ -180,8 +180,8 @@ impl<H: InboundHandler, T: Transport> Client<H, T> {
 
         // read_down: read thread holds tx as a drop-guard — rx unblocks when thread exits
         let (read_down_tx, read_down_rx) = mpsc::sync_channel::<()>(1);
-        // connack: read thread forwards CONNACK to the caller blocked in handshake()
-        let (connack_tx, connack_rx) = mpsc::sync_channel::<codec::ConnAck>(1);
+        // connack: read thread forwards CONNACK, or the error that stopped it, to the caller blocked in handshake()
+        let (connack_tx, connack_rx) = mpsc::sync_channel::<Result<codec::ConnAck, Error>>(1);
 
         let inner = Arc::new(ClientInner {
             opts,
@@ -401,7 +401,7 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send> ClientInner<H, W> {
     /// Sends CONNECT, blocks waiting for CONNACK from the read thread channel.
     /// On success, checks `session_present` and retransmits any inflight
     /// messages from the previous session.
-    fn handshake(&self, connack_rx: mpsc::Receiver<codec::ConnAck>) -> Result<(), Error> {
+    fn handshake(&self, connack_rx: mpsc::Receiver<Result<codec::ConnAck, Error>>) -> Result<(), Error> {
         let deadline = self.opts.connect_timeout.map(|v| Instant::now() + v);
 
         // Send CONNECT packet and mark connection as alive so read thread
@@ -415,8 +415,11 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send> ClientInner<H, W> {
         let connack = match deadline {
             Some(ddl) => connack_rx
                 .recv_timeout(ddl.saturating_duration_since(Instant::now()))
-                .map_err(|_| Error::Timeout)?,
-            None => connack_rx.recv().map_err(|_| Error::Disconnected)?,
+                .map_err(|e| match e {
+                    mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                    mpsc::RecvTimeoutError::Disconnected => Error::Disconnected,
+                })??,
+            None => connack_rx.recv().map_err(|_| Error::Disconnected)??,
         };
 
         if connack.return_code != codec::ConnectReturnCode::Accepted {
@@ -491,7 +494,7 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send> ClientInner<H, W> {
     /// Reads bytes from transport into a buffer, then calls `drain_decoded_packets`
     /// to decode complete packets and dispatch them. Terminates the connection
     /// on EOF or IO error.
-    fn read(&self, mut reader: impl Read, connack_tx: mpsc::SyncSender<codec::ConnAck>) {
+    fn read(&self, mut reader: impl Read, connack_tx: mpsc::SyncSender<Result<codec::ConnAck, Error>>) {
         let mut tmp = [0u8; 4096];
         let mut buf = BytesMut::with_capacity(8192);
 
@@ -499,7 +502,7 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send> ClientInner<H, W> {
             // First drain any complete packets already buffered from previous
             // reads — a single TCP read may contain multiple MQTT packets.
             if let Err(e) = self.drain_decoded_packets(&mut buf, &connack_tx) {
-                self.terminate(e, false, true);
+                self.terminate_read(e, &connack_tx);
                 return;
             }
 
@@ -509,20 +512,29 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send> ClientInner<H, W> {
             let n = match reader.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(ref e) => {
-                    if (e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock)
-                        && !self.alive.load(Ordering::SeqCst)
-                    {
-                        return;
-                    } else {
-                        break;
-                    }
+                Err(e)
+                    if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                        && !self.alive.load(Ordering::SeqCst) =>
+                {
+                    return;
+                }
+                Err(e) => {
+                    self.terminate_read(Error::Io(e), &connack_tx);
+                    return;
                 }
             };
             buf.extend_from_slice(&tmp[..n]);
         }
 
-        self.terminate(Error::Disconnected, false, true);
+        self.terminate_read(Error::Disconnected, &connack_tx);
+    }
+
+    /// Terminate after the read side stops, and hand the same error to `handshake()` if it is still waiting
+    fn terminate_read(&self, error: Error, connack_tx: &mpsc::SyncSender<Result<codec::ConnAck, Error>>) {
+        // terminate() runs first so on_disconnect fires before handshake() returns and clears `alive`
+        self.terminate(error.clone(), false, true);
+        // handshake() drops the receiver when it returns, so a failed send after that is expected
+        let _ = connack_tx.try_send(Err(error));
     }
 
     /// Keepalive thread main loop
@@ -563,14 +575,14 @@ impl<H: InboundHandler, W: Write + WriteTimeout + Send> ClientInner<H, W> {
     fn drain_decoded_packets(
         &self,
         buf: &mut BytesMut,
-        connack_tx: &mpsc::SyncSender<codec::ConnAck>,
+        connack_tx: &mpsc::SyncSender<Result<codec::ConnAck, Error>>,
     ) -> Result<(), Error> {
         loop {
             match codec::Packet::decode(buf) {
                 Ok(Some(pkt)) => {
                     self.pinger.record_received();
                     if let codec::Packet::ConnAck(connack) = pkt {
-                        let _ = connack_tx.try_send(connack);
+                        let _ = connack_tx.try_send(Ok(connack));
                         continue;
                     }
                     self.dispatch_packet(pkt)?;

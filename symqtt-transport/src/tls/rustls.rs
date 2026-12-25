@@ -9,17 +9,21 @@
 //! Lock ordering (must always be respected to avoid deadlock):
 //!   1. `conn` lock (TLS state)
 //!   2. `tcp_write` lock (TCP write fd)
+//!
+//! Records must reach TCP in the order they were encrypted, so a thread that
+//! produced records acquires `tcp_write` before releasing `conn`.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use symqtt::transport::{Transport, WriteTimeout};
 
-use super::{Cert, TlsConfig};
+use super::{CertificateDer, TlsConfig};
 
 type TlsConn = Arc<Mutex<ClientConnection>>;
 type TcpWriter = Arc<Mutex<TcpStream>>;
@@ -36,11 +40,24 @@ pub struct TlsTransport {
 }
 
 impl TlsTransport {
+    /// Create a builder for configuring and establishing a TLS connection
+    pub fn builder<A: ToSocketAddrs>(addr: A, config: TlsConfig) -> TlsTransportBuilder<A> {
+        TlsTransportBuilder {
+            addr,
+            config,
+            nodelay: false,
+            connect_timeout: None,
+        }
+    }
+
     /// Establish a TLS connection to `addr` using the given config
     ///
     /// Performs TCP connect, TLS handshake, then splits into independent
     /// read/write halves. After this call, read and write can proceed
     /// concurrently without blocking each other.
+    ///
+    /// Blocks until the OS-level TCP timeout and has no handshake timeout;
+    /// use [`TlsTransport::builder`] to bound both.
     ///
     /// # Errors
     ///
@@ -52,17 +69,17 @@ impl TlsTransport {
     /// Returns [`io::Error`] if certificate or key data is invalid.
     pub fn connect(addr: impl ToSocketAddrs, config: &TlsConfig) -> io::Result<Self> {
         let mut tcp = TcpStream::connect(addr)?;
-        let tls_config = build_client_config(config)?;
+        let mut conn = new_connection(config)?;
+        conn.complete_io(&mut tcp)?;
+        Self::split_conn(tcp, conn)
+    }
 
-        // Parse server name for SNI extension
-        let server_name = ServerName::try_from(config.server_name.clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-        // Create TLS client connection and complete handshake
-        let mut conn = ClientConnection::new(Arc::new(tls_config), server_name).map_err(io::Error::other)?;
-
-        conn.complete_io(&mut tcp).map_err(io::Error::other)?;
-
+    /// Split a handshaken connection into read/write halves
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the internal `try_clone` (fd duplication) fails.
+    fn split_conn(tcp: TcpStream, conn: ClientConnection) -> io::Result<Self> {
         let conn = Arc::new(Mutex::new(conn));
         // Clone fd for write half; read half retains the original
         let tcp_write = Arc::new(Mutex::new(tcp.try_clone()?));
@@ -73,6 +90,9 @@ impl TlsTransport {
                 conn: conn.clone(),
                 tcp_write: tcp_write.clone(),
                 buf: Vec::with_capacity(256),
+                cipher: vec![0u8; 16384].into_boxed_slice(),
+                cipher_start: 0,
+                cipher_end: 0,
             },
             write: TlsWriteHalf {
                 conn,
@@ -92,6 +112,84 @@ impl Transport for TlsTransport {
     }
 }
 
+/// Builder for configuring a [`TlsTransport`] connection
+pub struct TlsTransportBuilder<A> {
+    addr: A,
+    config: TlsConfig,
+    nodelay: bool,
+    connect_timeout: Option<Duration>,
+}
+
+impl<A: ToSocketAddrs> TlsTransportBuilder<A> {
+    /// Set the connection timeout
+    ///
+    /// Bounds the TCP connect and each socket read/write during the TLS
+    /// handshake. Without this, the TCP connect blocks until the OS-level
+    /// timeout (typically 60-120s) and the handshake blocks indefinitely.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Enable or disable `TCP_NODELAY` (Nagle's algorithm)
+    ///
+    /// When `true`, small packets are sent immediately without waiting to
+    /// coalesce with subsequent writes. Recommended for MQTT to reduce latency.
+    pub fn nodelay(mut self, nodelay: bool) -> Self {
+        self.nodelay = nodelay;
+        self
+    }
+
+    /// Establish the TCP connection and complete the TLS handshake
+    ///
+    /// Socket read/write timeouts are cleared after the handshake; write
+    /// timeouts are then controlled through [`WriteTimeout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if DNS resolution fails.
+    ///
+    /// Returns [`io::Error`] if the TCP connect or the TLS handshake times out
+    /// (`ErrorKind::TimedOut` or `ErrorKind::WouldBlock`, platform dependent).
+    ///
+    /// Returns [`io::Error`] if TLS handshake fails (certificate verification
+    /// failure, protocol version mismatch, etc.).
+    ///
+    /// Returns [`io::Error`] if certificate or key data is invalid.
+    pub fn connect(self) -> io::Result<TlsTransport> {
+        let mut tcp = match self.connect_timeout {
+            Some(timeout) => {
+                // Iterate all resolved addresses, try each
+                let mut last_err = None;
+                let mut connected = None;
+                for sock_addr in self.addr.to_socket_addrs()? {
+                    match TcpStream::connect_timeout(&sock_addr, timeout) {
+                        Ok(s) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                connected.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no addresses resolved"))
+                })?
+            }
+            None => TcpStream::connect(self.addr)?,
+        };
+        tcp.set_nodelay(self.nodelay)?;
+
+        let mut conn = new_connection(&self.config)?;
+        tcp.set_read_timeout(self.connect_timeout)?;
+        tcp.set_write_timeout(self.connect_timeout)?;
+        conn.complete_io(&mut tcp)?;
+        tcp.set_read_timeout(None)?;
+        tcp.set_write_timeout(None)?;
+
+        TlsTransport::split_conn(tcp, conn)
+    }
+}
+
 /// Read half — owns a TCP read fd, shares TLS state and TCP write fd
 pub struct TlsReadHalf {
     tcp_read: TcpStream,
@@ -99,37 +197,38 @@ pub struct TlsReadHalf {
     tcp_write: TcpWriter,
     /// Buffered TLS control data pending flush (key update responses, alerts)
     buf: Vec<u8>,
+    /// Ciphertext read from TCP, not yet fed to rustls
+    cipher: Box<[u8]>,
+    /// Unfed ciphertext is `cipher[cipher_start..cipher_end]`
+    cipher_start: usize,
+    cipher_end: usize,
 }
 
-impl TlsReadHalf {
-    /// Flush buffered control data to TCP (must be called WITHOUT conn lock held)
-    fn flush_control(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let mut w = self.tcp_write.lock().unwrap();
-        w.write_all(&self.buf)?;
-        self.buf.clear();
-        Ok(())
-    }
-}
-
-/// Feed ciphertext into TLS engine, process packets, and collect any
-/// outbound control records (key update responses, alerts) into `buf`
+/// Feed ciphertext into TLS engine until plaintext becomes readable, and
+/// collect any outbound control records (key update responses, alerts) into `buf`
+///
+/// # Returns
+///
+/// Number of bytes of `data` consumed; the caller keeps the rest for the next call
 ///
 /// # Errors
 ///
 /// Returns [`io::Error`] if the TLS engine fails to process ciphertext
 /// (e.g. decryption error, MAC verification failure).
-fn feed_and_drain(conn: &mut ClientConnection, data: &[u8], buf: &mut Vec<u8>) -> io::Result<()> {
+fn feed_and_drain(conn: &mut ClientConnection, data: &[u8], buf: &mut Vec<u8>) -> io::Result<usize> {
     let mut remaining = data;
     while !remaining.is_empty() {
         let n = conn.read_tls(&mut remaining)?;
         if n == 0 {
             break;
         }
-        conn.process_new_packets()
+        let state = conn
+            .process_new_packets()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // rustls rejects more ciphertext once buffered plaintext exceeds its limit, so the caller drains it first
+        if state.plaintext_bytes_to_read() > 0 {
+            break;
+        }
     }
     // Collect control records produced by the engine (e.g. key update response)
     if conn.wants_write() {
@@ -138,7 +237,7 @@ fn feed_and_drain(conn: &mut ClientConnection, data: &[u8], buf: &mut Vec<u8>) -
             conn.write_tls(buf)?;
         }
     }
-    Ok(())
+    Ok(data.len() - remaining.len())
 }
 
 impl Read for TlsReadHalf {
@@ -158,23 +257,35 @@ impl Read for TlsReadHalf {
                 return Ok(0);
             }
 
-            // Release lock before blocking TCP read
-            drop(conn);
+            // Read TCP only after the previous ciphertext is fully fed
+            if self.cipher_start == self.cipher_end {
+                // Release lock before blocking TCP read
+                drop(conn);
 
-            let mut tcp_buf = [0u8; 16384];
-            let n = self.tcp_read.read(&mut tcp_buf)?;
-            if n == 0 {
-                return Ok(0);
+                let n = self.tcp_read.read(&mut self.cipher)?;
+                if n == 0 {
+                    return Ok(0);
+                }
+                self.cipher_start = 0;
+                self.cipher_end = n;
+
+                conn = self.conn.lock().unwrap();
             }
 
-            // Re-acquire lock, feed ciphertext, decrypt
-            let mut conn = self.conn.lock().unwrap();
-            feed_and_drain(&mut conn, &tcp_buf[..n], &mut self.buf)?;
+            let fed = feed_and_drain(
+                &mut conn,
+                &self.cipher[self.cipher_start..self.cipher_end],
+                &mut self.buf,
+            )?;
+            self.cipher_start += fed;
             let result = conn.reader().read(buf);
-            drop(conn);
-
-            // Flush control data (respects lock ordering: conn released first)
-            self.flush_control()?;
+            if !self.buf.is_empty() {
+                // Take tcp_write before releasing conn so control records keep their encryption order
+                let mut w = self.tcp_write.lock().unwrap();
+                drop(conn);
+                w.write_all(&self.buf)?;
+                self.buf.clear();
+            }
 
             match result {
                 Ok(n) => return Ok(n),
@@ -201,10 +312,10 @@ impl Write for TlsWriteHalf {
         let mut conn = self.conn.lock().unwrap();
         let n = conn.writer().write(buf)?;
         drain_tls(&mut conn, &mut self.buf)?;
-        drop(conn);
 
-        // Batch write ciphertext to TCP
+        // Batch write ciphertext to TCP; take tcp_write before releasing conn to keep record order
         let mut w = self.tcp_write.lock().unwrap();
+        drop(conn);
         w.write_all(&self.buf)?;
         self.buf.clear();
         Ok(n)
@@ -215,9 +326,9 @@ impl Write for TlsWriteHalf {
 
         let mut conn = self.conn.lock().unwrap();
         drain_tls(&mut conn, &mut self.buf)?;
+        let mut w = self.tcp_write.lock().unwrap();
         drop(conn);
 
-        let mut w = self.tcp_write.lock().unwrap();
         if !self.buf.is_empty() {
             w.write_all(&self.buf)?;
             self.buf.clear();
@@ -240,9 +351,10 @@ impl WriteTimeout for TlsWriteHalf {
         while conn.wants_write() {
             conn.write_tls(&mut buf)?;
         }
-        drop(conn);
 
         let mut w = self.tcp_write.lock().unwrap();
+        drop(conn);
+
         if !buf.is_empty() {
             let _ = w.write_all(&buf);
         }
@@ -262,35 +374,54 @@ fn drain_tls(conn: &mut ClientConnection, buf: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
+/// Create a client connection for the SNI name in `config`, ready to handshake
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if building the [`ClientConfig`] fails.
+///
+/// Returns [`io::Error`] if `config.server_name` is not a valid DNS name or IP address.
+fn new_connection(config: &TlsConfig) -> io::Result<ClientConnection> {
+    let tls_config = build_client_config(config)?;
+    let server_name =
+        ServerName::try_from(config.server_name.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    ClientConnection::new(Arc::new(tls_config), server_name).map_err(io::Error::other)
+}
+
 /// Build a rustls [`ClientConfig`] from user-provided [`TlsConfig`]
 ///
 /// # Errors
 ///
-/// Returns [`io::Error`] if CA certificate reading or parsing fails.
+/// Returns [`io::Error`] if a CA certificate is not a valid trust anchor.
 ///
 /// Returns [`io::Error`] if client certificate/key is invalid or mismatched.
+///
+/// Returns [`io::Error`] if the crypto provider supports none of the default protocol versions.
 fn build_client_config(config: &TlsConfig) -> io::Result<ClientConfig> {
     let root_store = match &config.ca {
         Some(ca) => load_custom_roots(ca)?,
         None => load_default_roots()?,
     };
 
+    // Prefer a process-level provider installed by the application; fall back to aws-lc-rs
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let builder = if config.danger_skip_verify {
-        ClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
     } else {
-        ClientConfig::builder().with_root_certificates(root_store)
+        builder.with_root_certificates(root_store)
     };
 
     match &config.client_auth {
-        Some(auth) => {
-            let certs = load_certs(&auth.cert)?;
-            let key = load_private_key(&auth.key)?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-        }
+        Some(auth) => builder
+            .with_client_auth_cert(auth.cert_chain.clone(), auth.key.clone_key())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         None => Ok(builder.with_no_client_auth()),
     }
 }
@@ -361,44 +492,68 @@ fn load_default_roots() -> io::Result<RootCertStore> {
     Ok(store)
 }
 
-/// Load custom CA certificate chain from a user-specified source
+/// Build a root store from user-provided CA certificates
 ///
 /// # Errors
 ///
-/// Returns [`io::Error`] if PEM data reading or certificate parsing fails.
-fn load_custom_roots(source: &Cert) -> io::Result<RootCertStore> {
-    let pem_data = source.read()?;
+/// Returns [`io::Error`] if a certificate cannot be parsed as a trust anchor.
+fn load_custom_roots(ca: &[CertificateDer<'static>]) -> io::Result<RootCertStore> {
     let mut store = RootCertStore::empty();
-
-    for cert in rustls_pemfile::certs(&mut pem_data.as_slice()) {
-        let cert = cert.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    for cert in ca {
         store
-            .add(cert)
+            .add(cert.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     }
 
     Ok(store)
 }
 
-/// Load client certificate chain from PEM source
-///
-/// # Errors
-///
-/// Returns [`io::Error`] if PEM data reading fails or certificate format is invalid.
-fn load_certs(source: &Cert) -> io::Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
-    let pem_data = source.read()?;
-    rustls_pemfile::certs(&mut pem_data.as_slice())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::time::Instant;
 
-/// Load private key from PEM source (tries PKCS8, RSA, then EC formats)
-///
-/// # Errors
-///
-/// Returns [`io::Error`] if PEM data reading fails or no valid private key is found.
-fn load_private_key(source: &Cert) -> io::Result<rustls::pki_types::PrivateKeyDer<'static>> {
-    let pem_data = source.read()?;
-    rustls_pemfile::private_key(&mut pem_data.as_slice())?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key found in PEM"))
+    use super::*;
+
+    fn tls_config() -> TlsConfig {
+        TlsConfig {
+            server_name: "localhost".to_string(),
+            ca: None,
+            client_auth: None,
+            danger_skip_verify: false,
+        }
+    }
+
+    #[test]
+    fn test_builder_connect_errors() {
+        // listen: true keeps a listener that never answers the ClientHello; false closes the port
+        let cases: &[(&str, bool, &[io::ErrorKind])] = &[
+            (
+                "handshake timeout",
+                true,
+                &[io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut],
+            ),
+            ("connection refused", false, &[io::ErrorKind::ConnectionRefused]),
+        ];
+        for &(name, listen, want) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _listener = listen.then_some(listener);
+
+            let start = Instant::now();
+            let err = match TlsTransport::builder(addr, tls_config())
+                .connect_timeout(Duration::from_millis(200))
+                .connect()
+            {
+                Ok(_) => panic!("{name}: connect succeeded"),
+                Err(e) => e,
+            };
+            assert!(want.contains(&err.kind()), "{name}: kind={:?}, err={err}", err.kind());
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{name}: took {:?}",
+                start.elapsed()
+            );
+        }
+    }
 }

@@ -62,7 +62,7 @@
 ```toml
 [dependencies]
 symqtt = "0.1"
-symqtt-transport = "0.1"
+symqtt-transport = "0.2"
 bytes = "1"
 ```
 
@@ -136,7 +136,7 @@ client.disconnect(ReasonCode::Success, Some(Duration::from_secs(5)));
 
 ```toml
 [dependencies]
-symqtt-transport = { version = "0.1", features = ["tls"] }
+symqtt-transport = { version = "0.2", features = ["tls"] }
 ```
 
 | Feature | 说明 |
@@ -145,9 +145,19 @@ symqtt-transport = { version = "0.1", features = ["tls"] }
 | `tls-rustls-native-certs` | 使用系统原生 CA 证书的 TLS |
 
 ```rust
-use symqtt_transport::tls::TlsTransport;
+use std::time::Duration;
 
-let transport = TlsTransport::builder("broker.example.com:8883")
+use symqtt_transport::tls::{TlsConfig, TlsTransport};
+
+let config = TlsConfig {
+    server_name: "broker.example.com".to_string(),
+    ca: None,
+    client_auth: None,
+    danger_skip_verify: false,
+};
+let transport = TlsTransport::builder("broker.example.com:8883", config)
+    .connect_timeout(Duration::from_secs(5))
+    .nodelay(true)
     .connect()
     .expect("tls connect failed");
 ```

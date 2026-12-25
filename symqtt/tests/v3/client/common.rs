@@ -28,6 +28,8 @@ pub struct MockReader {
     pub block_on_empty: bool,
     /// Used to signal the blocked reader to unblock (e.g. when writer is shut down).
     pub shutdown_rx: Option<std::sync::mpsc::Receiver<()>>,
+    /// If set, `read()` returns this error once `data` is exhausted.
+    pub fail_with: Option<io::ErrorKind>,
 }
 
 impl MockReader {
@@ -38,6 +40,7 @@ impl MockReader {
             initial_delay: None,
             block_on_empty: false,
             shutdown_rx: None,
+            fail_with: None,
         }
     }
 
@@ -49,6 +52,7 @@ impl MockReader {
             initial_delay: Some(dur),
             block_on_empty: false,
             shutdown_rx: None,
+            fail_with: None,
         }
     }
 }
@@ -61,6 +65,9 @@ impl Read for MockReader {
         }
 
         if self.pos >= self.data.len() {
+            if let Some(kind) = self.fail_with {
+                return Err(io::Error::new(kind, "mock read failure"));
+            }
             if self.block_on_empty {
                 // Block until shutdown signal arrives
                 if let Some(ref rx) = self.shutdown_rx {
@@ -210,6 +217,7 @@ pub fn mock_transport(broker_data: Vec<u8>) -> (MockTransport, SharedBuf) {
         initial_delay: None,
         block_on_empty: true,
         shutdown_rx: Some(shutdown_rx),
+        fail_with: None,
     };
     let writer = MockWriter {
         capture: capture.clone(),

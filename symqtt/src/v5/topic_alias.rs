@@ -13,10 +13,11 @@ use super::error::Error;
 /// Maintains a topic→alias mapping. Capacity is set by the server's
 /// `topic_alias_maximum` from CONNACK.
 pub struct OutboundTopicAliases {
-    /// topic → alias (1-based)
-    map: HashMap<String, u16>,
+    /// topic → (alias, whether a PUBLISH carrying topic and alias has been written)
+    map: HashMap<String, (u16, bool)>,
     max: u16,
-    next: u16,
+    /// Next alias to assign; u32 so assigning alias `u16::MAX` does not overflow
+    next: u32,
 }
 
 impl OutboundTopicAliases {
@@ -30,27 +31,40 @@ impl OutboundTopicAliases {
         }
     }
 
-    /// Attempt to resolve a topic to an alias.
+    /// Attempt to resolve a topic to an alias, assigning a new one when the table has room.
     ///
     /// Returns:
-    /// - `Some((alias, true))` — existing alias found, send with empty topic + alias
-    /// - `Some((alias, false))` — new alias assigned, send with topic + alias (registration)
+    /// - `Some((alias, true))` — the server knows the mapping, send with empty topic + alias
+    /// - `Some((alias, false))` — not yet registered, send with topic + alias, then call [`register`](Self::register)
     /// - `None` — alias table disabled or full, send normally without alias
+    ///
+    /// An alias stays assigned to its topic even if the registering PUBLISH is never sent;
+    /// every PUBLISH carries the full topic until one of them is written.
     pub fn resolve(&mut self, topic: &str) -> Option<(u16, bool)> {
         if self.max == 0 {
             return None;
         }
-        if let Some(&alias) = self.map.get(topic) {
-            return Some((alias, true)); // existing
+        if let Some(&entry) = self.map.get(topic) {
+            return Some(entry);
         }
         // Try to allocate a new alias
-        if self.next <= self.max {
-            let alias = self.next;
+        if self.next <= u32::from(self.max) {
+            let alias = self.next as u16;
             self.next += 1;
-            self.map.insert(topic.to_string(), alias);
+            self.map.insert(topic.to_string(), (alias, false));
             Some((alias, false)) // new registration
         } else {
             None // table full
+        }
+    }
+
+    /// Mark the mapping for `topic` as known to the server.
+    ///
+    /// Call only after a PUBLISH carrying the full topic and its alias was written, so any
+    /// PUBLISH that later omits the topic is written after the registration [MQTTv5-3.3.2.3.4].
+    pub fn register(&mut self, topic: &str) {
+        if let Some(entry) = self.map.get_mut(topic) {
+            entry.1 = true;
         }
     }
 
@@ -130,6 +144,7 @@ mod tests {
         let mut aliases = OutboundTopicAliases::new(10);
         let result = aliases.resolve("sensor/temp");
         assert_eq!(result, Some((1, false)));
+        aliases.register("sensor/temp");
         let result = aliases.resolve("sensor/temp");
         assert_eq!(result, Some((1, true)));
     }
@@ -139,6 +154,8 @@ mod tests {
         let mut aliases = OutboundTopicAliases::new(10);
         assert_eq!(aliases.resolve("a"), Some((1, false)));
         assert_eq!(aliases.resolve("b"), Some((2, false)));
+        aliases.register("a");
+        aliases.register("b");
         assert_eq!(aliases.resolve("a"), Some((1, true)));
         assert_eq!(aliases.resolve("b"), Some((2, true)));
     }
@@ -149,13 +166,37 @@ mod tests {
         assert_eq!(aliases.resolve("a"), Some((1, false)));
         assert_eq!(aliases.resolve("b"), Some((2, false)));
         assert_eq!(aliases.resolve("c"), None);
+        aliases.register("a");
         assert_eq!(aliases.resolve("a"), Some((1, true)));
+    }
+
+    #[test]
+    fn outbound_unregistered_alias_keeps_full_topic() {
+        let mut aliases = OutboundTopicAliases::new(10);
+        assert_eq!(aliases.resolve("a"), Some((1, false)));
+        // Registering PUBLISH was never written: keep the same alias and keep sending the topic
+        assert_eq!(aliases.resolve("a"), Some((1, false)));
+        assert_eq!(aliases.resolve("b"), Some((2, false)));
+        aliases.register("a");
+        assert_eq!(aliases.resolve("a"), Some((1, true)));
+        assert_eq!(aliases.resolve("b"), Some((2, false)));
+    }
+
+    #[test]
+    fn outbound_max_alias_does_not_overflow() {
+        let mut aliases = OutboundTopicAliases::new(u16::MAX);
+        for i in 1..=u16::MAX {
+            assert_eq!(aliases.resolve(&i.to_string()), Some((i, false)));
+        }
+        assert_eq!(aliases.resolve("one-more"), None);
+        assert_eq!(aliases.resolve("another"), None);
     }
 
     #[test]
     fn outbound_reset() {
         let mut aliases = OutboundTopicAliases::new(2);
         aliases.resolve("a");
+        aliases.register("a");
         aliases.reset(3);
         assert_eq!(aliases.resolve("a"), Some((1, false)));
     }

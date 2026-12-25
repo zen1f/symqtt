@@ -36,11 +36,10 @@
 //!   cargo run -p symqtt-examples --example v5-tls
 //! ```
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use symqtt::v5::{Client, ConnectOptions, Disconnect, Error, InboundHandler, Publish, ReasonCode, Session};
-use symqtt_transport::tls::{Cert, ClientAuth, TlsConfig, TlsTransport};
+use symqtt_transport::tls::{CertificateDer, ClientAuth, PemObject, PrivateKeyDer, TlsConfig, TlsTransport};
 
 struct Handler;
 
@@ -65,15 +64,21 @@ fn main() {
     let server_name = std::env::var("MQTT_TLS_SERVER_NAME").unwrap_or_else(|_| "localhost".to_string());
 
     // Custom CA certificate (overrides system root store)
-    let ca = std::env::var("MQTT_TLS_CA").ok().map(|p| Cert::File(PathBuf::from(p)));
+    let ca = std::env::var("MQTT_TLS_CA").ok().map(|path| {
+        CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect)
+            .expect("failed to load CA certificates")
+    });
 
     // Client certificate + key for mutual TLS
     let client_auth = match (std::env::var("MQTT_TLS_CERT"), std::env::var("MQTT_TLS_KEY")) {
         (Ok(cert_path), Ok(key_path)) => {
             log::info!("mTLS enabled: cert={cert_path}, key={key_path}");
             Some(ClientAuth {
-                cert: Cert::File(PathBuf::from(cert_path)),
-                key: Cert::File(PathBuf::from(key_path)),
+                cert_chain: CertificateDer::pem_file_iter(&cert_path)
+                    .and_then(Iterator::collect)
+                    .expect("failed to load client certificate chain"),
+                key: PrivateKeyDer::from_pem_file(&key_path).expect("failed to load client private key"),
             })
         }
         (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
@@ -98,7 +103,11 @@ fn main() {
     };
 
     let session = Session::new();
-    let transport = TlsTransport::connect(&addr, &tls_config).expect("tls connect failed");
+    let transport = TlsTransport::builder(&addr, tls_config)
+        .connect_timeout(Duration::from_secs(5))
+        .nodelay(true)
+        .connect()
+        .expect("tls connect failed");
     let client = Client::connect(opts, Handler, session, transport).expect("mqtt connect failed");
 
     log::info!("connected via TLS to {addr}");

@@ -143,6 +143,7 @@ fn publish_releases_pkid_on_write_failure() {
         initial_delay: None,
         block_on_empty: true,
         shutdown_rx: Some(shutdown_rx),
+        fail_with: None,
     };
     let mut writer = MockWriter::new(capture.clone());
     writer.error_after = Some(1); // fail on 2nd write (publish)

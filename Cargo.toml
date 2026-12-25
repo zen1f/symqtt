@@ -22,10 +22,10 @@ smallvec = "1"
 env_logger = "0.11"
 
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
-rustls-pemfile = "2"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
 webpki-roots = "1"
 rustls-native-certs = "0.8"
 
-symqtt = { path = "symqtt", version = "0.1.1" }
+symqtt = { path = "symqtt", version = "0.1.2" }
 symqtt-codec = { path = "symqtt-codec", version = "0.1.0" }
-symqtt-transport = { path = "symqtt-transport", version = "0.1.0" }
+symqtt-transport = { path = "symqtt-transport", version = "0.2.0" }

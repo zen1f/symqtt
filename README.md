@@ -62,7 +62,7 @@ If your application already uses Tokio and benefits from async, use rumqttc — 
 ```toml
 [dependencies]
 symqtt = "0.1"
-symqtt-transport = "0.1"
+symqtt-transport = "0.2"
 bytes = "1"
 ```
 
@@ -136,7 +136,7 @@ For complete examples, see [`examples/v3/`](examples/v3/) and [`examples/v5/`](e
 
 ```toml
 [dependencies]
-symqtt-transport = { version = "0.1", features = ["tls"] }
+symqtt-transport = { version = "0.2", features = ["tls"] }
 ```
 
 | Feature | Description |
@@ -145,9 +145,19 @@ symqtt-transport = { version = "0.1", features = ["tls"] }
 | `tls-rustls-native-certs` | TLS with system native CA certificates |
 
 ```rust
-use symqtt_transport::tls::TlsTransport;
+use std::time::Duration;
 
-let transport = TlsTransport::builder("broker.example.com:8883")
+use symqtt_transport::tls::{TlsConfig, TlsTransport};
+
+let config = TlsConfig {
+    server_name: "broker.example.com".to_string(),
+    ca: None,
+    client_auth: None,
+    danger_skip_verify: false,
+};
+let transport = TlsTransport::builder("broker.example.com:8883", config)
+    .connect_timeout(Duration::from_secs(5))
+    .nodelay(true)
     .connect()
     .expect("tls connect failed");
 ```

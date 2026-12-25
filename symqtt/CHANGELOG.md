@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.2 - 2026-12-25
+
+### Changed
+
+- v3 / v5: a transport read error ends the connection with `Error::Io` (passed to `InboundHandler::on_disconnect`) instead of `Error::Disconnected`; EOF still reports `Disconnected`
+- v3 / v5: `Client::connect` returns the error that stopped the read thread before CONNACK, such as a TLS alert when the server rejects the client certificate, instead of `Error::Timeout`; when the connection closes before CONNACK it returns `Error::Disconnected` without waiting for `connect_timeout`
+
+### Fixed
+
+- v5: a PUBLISH that failed before reaching the transport (`PacketTooLarge`, `WindowFull`) left its new topic alias marked as known, so the next PUBLISH on that topic sent the alias with an empty topic and the server disconnected with Protocol Error; an alias now counts as registered only after a PUBLISH carrying it with the full topic was written
+- v5: threads publishing to the same new topic concurrently could write an empty-topic PUBLISH before the one registering its alias
+- v5: assigning outbound topic alias 65535 overflowed the alias counter
+
 ## 0.1.1 - 2026-08-14
 
 ### Changed
